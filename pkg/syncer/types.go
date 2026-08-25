@@ -159,6 +159,7 @@ type metadataSyncInformer struct {
 	supervisorSnapClient        snapshotterClientSet.Interface
 	supervisorSnapRestConf      *restclient.Config
 	supervisorSnapRuntimeClient client.Client
+	memoryProfiler              *MemoryProfiler
 }
 
 const (

@@ -639,6 +639,17 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			}
 		}
 
+		// Initialize memory profiler for Supervisor mode to detect memory leaks
+		memProfiler := NewMemoryProfiler(
+			WithDumpDir("/var/lib/csi/memory-profiles"),
+			WithMemoryThreshold(90),
+			WithCheckInterval(30*time.Second),
+		)
+		metadataSyncer.memoryProfiler = memProfiler
+		if err := memProfiler.Start(ctx); err != nil {
+			log.Errorf("failed to start memory profiler: %v", err)
+		}
+
 	} else {
 		// code block only applicable to Vanilla
 		// Initialize volume manager with vcenter credentials for Vanilla flavor
