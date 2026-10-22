@@ -24,6 +24,7 @@ set -o pipefail
 set -x
 
 DO_WINDOWS_BUILD=${DO_WINDOWS_BUILD_ENV:-true}
+DEV_BUILD=$(printf '%s' "${DEV_BUILD:-false}" | tr '[:upper:]' '[:lower:]')
 
 # BASE_REPO is the root path of the image repository
 readonly BASE_IMAGE_REPO=us-central1-docker.pkg.dev/k8s-staging-images/csi-vsphere
@@ -46,11 +47,15 @@ fi
 GCR_KEY_FILE="${GCR_KEY_FILE:-}"
 GOPROXY="${GOPROXY:-https://proxy.golang.org}"
 BUILD_RELEASE_TYPE="${BUILD_RELEASE_TYPE:-}"
+if [[ "${DEV_BUILD}" == true ]]; then
+  BUILD_RELEASE_TYPE="${BUILD_RELEASE_TYPE:-ci}"
+fi
 
 # CUSTOM_REPO_FOR_GOLANG can be used to pass custom repository for golang builder image.
 # Please ensure it ends with a '/'.
 # Example: CUSTOM_REPO_FOR_GOLANG=<docker-registry>/dockerhub-proxy-cache/library/
-GOLANG_IMAGE=${CUSTOM_REPO_FOR_GOLANG:-}golang:1.27.1
+GO_VERSION=$(awk '$1 == "go" { print $2; exit }' go.mod)
+GOLANG_IMAGE=${CUSTOM_REPO_FOR_GOLANG:-}golang:${GO_VERSION}
 
 ARCH=amd64
 OSVERSION=1809
@@ -76,6 +81,7 @@ usage: ${0} [FLAGS]
   Honored environment variables:
   GCR_KEY_FILE
   GOPROXY
+  DEV_BUILD    true or TRUE builds locally with the Go version in go.mod or newer
 
 FLAGS
   -h    show this help and exit
@@ -109,8 +115,23 @@ function fatal() {
   error "${@}" || exit 1
 }
 
+# Always invoke go build so source and linker flag changes are detected. Omitting
+# -a lets both binaries and subsequent invocations share the host's Go caches.
+function build_dev_binary() {
+  local target_os="$1" command_name="$2" binary_name="$3" version_package="$4"
+  mkdir -p ".build/dev/${target_os}_${ARCH}"
+  CGO_ENABLED=0 GOFIPS=1 GOFIPS140=off GOEXPERIMENT=boringcrypto \
+    GOOS="${target_os}" GOARCH="${ARCH}" GOPROXY="${GOPROXY}" GOTOOLCHAIN=local \
+    go build -ldflags="-w -s -extldflags=static -X sigs.k8s.io/vsphere-csi-driver/v3/${version_package}.Version=${VERSION}" \
+    -o ".build/dev/${target_os}_${ARCH}/${binary_name}" "./cmd/${command_name}"
+}
 
 function build_driver_images_windows() {
+  local dockerfile=images/windows/driver/Dockerfile
+  if [[ "${DEV_BUILD}" == true ]]; then
+    build_dev_binary windows vsphere-csi vsphere-csi pkg/csi/service
+    dockerfile=images/windows/driver/Dockerfile.dev
+  fi
   docker buildx use vsphere-csi-builder-win || docker buildx create --driver-opt image=moby/buildkit:v0.10.6 --name vsphere-csi-builder-win --platform windows/amd64 --use
   echo "building ${CSI_IMAGE_NAME}:${VERSION} for windows"
   # some registry do not allow uppercase tags
@@ -119,7 +140,7 @@ function build_driver_images_windows() {
   docker buildx build \
    --platform "windows" \
    --output "${WINDOWS_IMAGE_OUTPUT}" \
-   --file images/windows/driver/Dockerfile \
+   --file "${dockerfile}" \
    --tag "${tag}" \
    --build-arg "OSVERSION=${OSVERSION}" \
    --build-arg "VERSION=$(git describe --tags --always)" \
@@ -132,13 +153,20 @@ function build_driver_images_windows() {
 }
 
 function build_driver_images_linux() {
+  local dockerfile=images/driver/Dockerfile
+  local build_command=(docker buildx build)
+  if [[ "${DEV_BUILD}" == true ]]; then
+    build_dev_binary linux vsphere-csi vsphere-csi pkg/csi/service
+    build_command+=(--builder "${DEV_DOCKER_BUILDER}")
+    dockerfile=images/driver/Dockerfile.dev
+  fi
   echo "building ${CSI_IMAGE_NAME}:${VERSION} for linux"
   docker buildx rm vsphere-csi-builder-win || echo "builder instance not found, safe to proceed"
   tag="${CSI_IMAGE_NAME}-linux-${ARCH}:${VERSION}"
-  docker buildx build \
+  "${build_command[@]}" \
    --platform "linux/$ARCH" \
    --output "${LINUX_IMAGE_OUTPUT}" \
-   --file images/driver/Dockerfile \
+   --file "${dockerfile}" \
    --tag "${tag}" \
    --build-arg ARCH=amd64 \
    --build-arg "VERSION=$(git describe --tags --always)" \
@@ -151,10 +179,17 @@ function build_driver_images_linux() {
 }
 
 function build_syncer_image_linux() {
+  local dockerfile=images/syncer/Dockerfile
+  local build_command=(docker buildx build)
+  if [[ "${DEV_BUILD}" == true ]]; then
+    build_dev_binary linux syncer vsphere-syncer pkg/syncer
+    build_command+=(--builder "${DEV_DOCKER_BUILDER}")
+    dockerfile=images/syncer/Dockerfile.dev
+  fi
   echo "building ${SYNCER_IMAGE_NAME}:${VERSION} for linux"
-  docker buildx build --platform "linux/$ARCH"\
+  "${build_command[@]}" --platform "linux/$ARCH"\
       --output "${LINUX_IMAGE_OUTPUT}" \
-      -f images/syncer/Dockerfile \
+      -f "${dockerfile}" \
       -t "${SYNCER_IMAGE_NAME}":"${VERSION}" \
       --build-arg "VERSION=$(git describe --tags --always)" \
       --build-arg "GIT_COMMIT=$(git rev-parse HEAD)" \
@@ -280,85 +315,98 @@ function push_syncer_images() {
   fi
 }
 
-# Start of main script
-while getopts ":hk:lpr:t:" opt; do
-  case ${opt} in
-    h)
-      error "${USAGE}" && exit 1
+# Parse the entire build flow before starting long-running commands. This keeps
+# edits to this file during a build from being read as stray shell statements.
+function main() {
+  # Start of main script
+  while getopts ":hk:lpr:t:" opt; do
+    case ${opt} in
+      h)
+        error "${USAGE}" && exit 1
+        ;;
+      k)
+        GCR_KEY_FILE="${OPTARG}"
+        ;;
+      l)
+        LATEST=1
+        ;;
+      p)
+        PUSH=1
+        ;;
+      r)
+        REGISTRY="${OPTARG}"
+        ;;
+      t)
+        TARGET_COMPONENT="${OPTARG}"
+        ;;
+      \?)
+        error "invalid option: -${OPTARG} ${USAGE}" && exit 1
+        ;;
+      :)
+        error "option -${OPTARG} requires an argument" && exit 1
+        ;;
+    esac
+  done
+  shift $((OPTIND-1))
+
+  # Verify the GCR_KEY_FILE exists if defined
+  if [ "${GCR_KEY_FILE}" ]; then
+    [ -e "${GCR_KEY_FILE}" ] || fatal "key file ${GCR_KEY_FILE} does not exist"
+  fi
+
+  # Validate build/release type.
+  case "${BUILD_RELEASE_TYPE}" in
+    ci|pr|release)
+      # do nothing
       ;;
-    k)
-      GCR_KEY_FILE="${OPTARG}"
-      ;;
-    l)
-      LATEST=1
-      ;;
-    p)
-      PUSH=1
-      ;;
-    r)
-      REGISTRY="${OPTARG}"
-      ;;
-    t)
-      TARGET_COMPONENT="${OPTARG}"
-      ;;
-    \?)
-      error "invalid option: -${OPTARG} ${USAGE}" && exit 1
-      ;;
-    :)
-      error "option -${OPTARG} requires an argument" && exit 1
+    *)
+      fatal "invalid BUILD_RELEASE_TYPE: ${BUILD_RELEASE_TYPE}"
       ;;
   esac
-done
-shift $((OPTIND-1))
 
-# Verify the GCR_KEY_FILE exists if defined
-if [ "${GCR_KEY_FILE}" ]; then
-  [ -e "${GCR_KEY_FILE}" ] || fatal "key file ${GCR_KEY_FILE} does not exist"
-fi
+  mkdir -p .build
 
-# Validate build/release type.
-case "${BUILD_RELEASE_TYPE}" in
-  ci|pr|release)
-    # do nothing
-    ;;
-  *)
-    fatal "invalid BUILD_RELEASE_TYPE: ${BUILD_RELEASE_TYPE}"
-    ;;
-esac
-
-mkdir -p .build
-
-# make sure that Docker is available
-docker ps >/dev/null 2>&1 || fatal "Docker not available"
-
-# build container images, this will build linux images for backward compatibility
-build_images
-
-# Optionally push artifacts
-if [ "${PUSH}" ]; then
-  login
-  # if registry is provided take that name
-  if [ "${REGISTRY}" ]; then
-    CSI_IMAGE_NAME="${REGISTRY}driver"
+  if [[ "${DEV_BUILD}" == true ]]; then
+    bash hack/check-dev-go-version.sh
+    DEV_DOCKER_BUILDER=$(docker context show)
   fi
 
-  if [ "$DO_WINDOWS_BUILD" = true ]; then
-    # build windows images and push them to registry as currently windows images are build only when push is enabled
-    WINDOWS_IMAGE_OUTPUT="type=registry"
-    for osversion in "${OSVERSION_WIN[@]}"
-    do
-      OSVERSION="$osversion"
-      build_driver_images_windows
-    done
-  fi
-  # tag linux images with linux and push them to registry
-  LINUX_IMAGE_OUTPUT="type=registry"
-  build_driver_images_linux
-  if [ "$DO_WINDOWS_BUILD" = true ]; then
-    #create and push manifest for driver
-    push_manifest_driver
-  fi
-  #push syncer images
-  push_syncer_images
-fi
+  # make sure that Docker is available
+  docker ps >/dev/null 2>&1 || fatal "Docker not available"
 
+  # build container images, this will build linux images for backward compatibility
+  build_images
+
+  # Optionally push artifacts
+  if [ "${PUSH}" ]; then
+    login
+    # if registry is provided take that name
+    if [ "${REGISTRY}" ]; then
+      CSI_IMAGE_NAME="${REGISTRY}driver"
+    fi
+
+    if [ "$DO_WINDOWS_BUILD" = true ]; then
+      # build windows images and push them to registry as currently windows images are build only when push is enabled
+      WINDOWS_IMAGE_OUTPUT="type=registry"
+      for osversion in "${OSVERSION_WIN[@]}"
+      do
+        OSVERSION="$osversion"
+        build_driver_images_windows
+      done
+    fi
+    # tag linux images with linux and push them to registry
+    LINUX_IMAGE_OUTPUT="type=registry"
+    build_driver_images_linux
+    if [ "$DO_WINDOWS_BUILD" = true ]; then
+      #create and push manifest for driver
+      push_manifest_driver
+    fi
+    #push syncer images
+    push_syncer_images
+  fi
+
+}
+
+# Keep exit in the same parsed command so Bash never reads more of the file
+# after the build returns, even if the file changed in the meantime.
+main "$@"; exit

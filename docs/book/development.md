@@ -39,6 +39,38 @@
 
 ## How to test CSI driver in a Kubernetes cluster
 
+- For faster local development builds, cross-compile on your machine and copy
+  the binaries into the runtime images:
+
+  ``` sh
+  DEV_BUILD=TRUE DO_WINDOWS_BUILD_ENV=false make images
+  ```
+
+  Install the Go version declared in `go.mod` (currently Go 1.26.7) or newer and
+  ensure it is on `PATH`. Development builds check the installed compiler before
+  building and disable automatic toolchain downloads. They target `linux/amd64`,
+  including when the host is macOS/ARM64, and reuse the local Go module and build
+  caches across the driver, syncer, and subsequent builds. The first build still
+  downloads any missing dependencies. Runtime base images are prepared once from
+  `BASE_IMAGE` (default `photon:5.0`) and saved locally. Subsequent builds reuse
+  them and only copy in binaries and update metadata: no package upgrades,
+  installs, or `tdnf clean` run. Source and commit changes do not rebuild the bases.
+  Changing `BASE_IMAGE` or the corresponding production Dockerfile creates a new
+  runtime base. Remove its `vsphere-csi-dev/*-runtime` image to prepare it again.
+  These builds use the current Docker context's builder to access local images.
+
+  To reuse an existing prepared image immediately, set `DEV_DRIVER_BASE_IMAGE`
+  and/or `DEV_SYNCER_BASE_IMAGE` to its image reference. A driver base must already
+  contain `nfs-utils`, `util-linux`, `e2fsprogs`, and `xfsprogs`. `GOPROXY` overrides,
+  version metadata, and normal output image tags are preserved.
+
+  `DEV_BUILD=true` is also accepted, including as a Make command-line variable.
+  The `driver-image`, `syncer-image`, and `driver-windows-image` targets support
+  the same mode. If Windows builds are enabled, the Windows driver is compiled
+  locally for `windows/amd64`. Leaving `DEV_BUILD` unset keeps compilation inside
+  Docker. Direct calls to `hack/release.sh` also support `DEV_BUILD`. Development
+  builds default `BUILD_RELEASE_TYPE` to `ci` if it is unset.
+
 - Please make sure docker is installed before building the driver images.
 - Build driver images, tag them in your local registry and then push images to your container registry.
 vSphere CSI driver includes two images:

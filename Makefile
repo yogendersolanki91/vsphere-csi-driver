@@ -20,6 +20,19 @@ export GOEXPERIMENT=boringcrypto
 ################################################################################
 ##                             VERIFY GO VERSION                              ##
 ################################################################################
+# Development images require a local toolchain at least as new as go.mod requires.
+# Check before any go list/env calls can trigger an automatic toolchain download.
+export DEV_BUILD ?= false
+ifneq (,$(filter true TRUE,$(DEV_BUILD)))
+export GOTOOLCHAIN := local
+# Match the builder's boringcrypto configuration, independent of go env -w.
+export GOFIPS140 := off
+DEV_GO_CHECK := $(shell bash hack/check-dev-go-version.sh && echo ok)
+ifneq ($(DEV_GO_CHECK),ok)
+$(error DEV_BUILD requires the Go version specified in go.mod or newer; see above)
+endif
+endif
+
 # Go 1.13 required for Go modules.
 GO_VERSION_EXP := "go1.13"
 GO_VERSION_ACT := $(shell a="$$(go version | awk '{print $$3}')" && test $$(printf '%s\n%s' "$${a}" "$(GO_VERSION_EXP)" | sort | tail -n 1) = "$${a}" && printf '%s' "$${a}")
