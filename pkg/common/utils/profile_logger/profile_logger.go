@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package memory_watcher
+package profile_logger
 
 import (
 	"context"
@@ -78,11 +78,8 @@ type ProfileLogger struct {
 // newProfileLogger validates cfg, applies defaults and derives the dump
 // threshold from GOMEMLIMIT.
 func newProfileLogger(cfg Config) (*ProfileLogger, error) {
-	// Only heap, goroutine and allocs are logged by default. They are cheap to
-	// take at any time and show what retains memory, which goroutines are
-	// blocked and what is allocating. Other profiles, such as block and mutex,
-	// need runtime sampling enabled or add noticeable cost, so they are opt-in
-	// through Config.Profiles.
+	// By default only the following profiles are logged to avoid adding extra
+	// runtime costs. If required, more profiles can be added through Config.Profiles.
 	defaultProfiles := []string{"heap", "goroutine", "allocs"}
 
 	if cfg.ThresholdPercent == 0 {
@@ -115,11 +112,9 @@ func (p *ProfileLogger) getThreshold() uint64 {
 	return p.threshold
 }
 
-// InitMemoryWatcher validates cfg, resolves the dump threshold from GOMEMLIMIT and begins
-// watching; it returns immediately. It returns an error, and starts nothing, if
-// cfg is invalid or GOMEMLIMIT is not set. Watching stops after ctx is cancelled,
-// at the next GC cycle.
-func InitMemoryWatcher(ctx context.Context, cfg Config) error {
+// InitProfileLogger validates cfg, resolves the dump threshold from GOMEMLIMIT and begins
+// watching; it returns immediately. If cfg is invalid or GOMEMLIMIT is not set, it returns an error and exits.
+func InitProfileLogger(ctx context.Context, cfg Config) error {
 	p, err := newProfileLogger(cfg)
 	if err != nil {
 		return err
@@ -136,7 +131,11 @@ func (p *ProfileLogger) start(ctx context.Context) {
 		p.stopped.Store(true)
 		log.Info("memory watcher stopped")
 	}()
-	log.With("thresholdBytes", p.threshold, "profiles", p.cfg.Profiles).Info("memory watcher started")
+	log.With("profileLogger", p).Info("profile logger started")
+}
+
+func (p *ProfileLogger) String() string {
+	return fmt.Sprintf("thresholdBytes=%d profiles=%v cooldown=%s", p.threshold, p.cfg.Profiles, p.cfg.Cooldown)
 }
 
 // setThreshold derives the dump threshold and the elevated-heap level from

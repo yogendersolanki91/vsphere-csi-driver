@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package memory_watcher
+package profile_logger
 
 import (
 	"bytes"
@@ -398,10 +398,10 @@ func TestStartTriggersOnRealGCAndStopsOnCancel(t *testing.T) {
 	runtime.KeepAlive(sink)
 }
 
-func TestInitMemoryWatcherFailsWithoutGOMEMLIMIT(t *testing.T) {
+func TestInitProfileLoggerFailsWithoutGOMEMLIMIT(t *testing.T) {
 	setGoMemLimit(t, math.MaxInt64)
-	if err := InitMemoryWatcher(context.Background(), Config{}); err == nil {
-		t.Fatal("expected InitMemoryWatcher to fail when GOMEMLIMIT is not set")
+	if err := InitProfileLogger(context.Background(), Config{}); err == nil {
+		t.Fatal("expected InitProfileLogger to fail when GOMEMLIMIT is not set")
 	}
 }
 

@@ -28,7 +28,7 @@ import (
 
 	csiconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
-	memory_watcher "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/memory-watcher"
+	profile_logger "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/profile_logger"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -68,7 +68,7 @@ func main() {
 	}
 
 	if *enableProfileLogger {
-		if err := memory_watcher.InitMemoryWatcher(ctx, memory_watcher.Config{}); err != nil {
+		if err := profile_logger.InitProfileLogger(ctx, profile_logger.Config{}); err != nil {
 			log.Errorf("memory watcher is not started. Error: %+v", err)
 		}
 	}
