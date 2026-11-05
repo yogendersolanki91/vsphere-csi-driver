@@ -114,7 +114,7 @@ func main() {
 
 	if *enableProfileLogger {
 		if err := profile_logger.InitProfileLogger(ctx, profile_logger.Config{}); err != nil {
-			log.Errorf("memory watcher is not started. Error: %+v", err)
+			log.Errorf("profile logger is not started. Error: %+v", err)
 		}
 	}
 

@@ -2,15 +2,15 @@
 
 The CSI driver and syncer log `heap`, `goroutine`, and `allocs` profiles when live Go heap reaches 95% of `GOMEMLIMIT` after a GC cycle. Repeated dumps are limited to once every **five minutes**. `GOMEMLIMIT` must be set; this measures Go heap, not total container memory.
 
-The feature is on by default and can be turned off with `--enable-profile-logger=false`. When the live heap stays at or above 80% of `GOMEMLIMIT` for one minute after GC, a single `memory watcher: live heap did not drop below the elevated level after GC` warning is logged per episode, without profiles, so the timing of a climb can be matched against other log lines.
+The feature is on by default and can be turned off with `--enable-profile-logger=false`. When the live heap stays at or above 80% of `GOMEMLIMIT` for one minute after GC, a single `profile logger: live heap did not drop below the elevated level after GC` warning is logged per episode, without profiles, so the timing of a climb can be matched against other log lines.
 
 ## What appears in the logs
 
 When the threshold is reached, look for:
 
-1. `memory watcher: live heap reached threshold, writing profiles to the log`, with `liveHeapBytes` and `thresholdBytes`.
-2. For each profile, `memory watcher profile begin`, numbered `memory watcher profile chunk` records containing base64 `data`, and `memory watcher profile end` with chunk and byte counts.
-3. `memory watcher: wrote profiles` when the dump finishes, or `memory watcher: writing profiles failed` if it fails.
+1. `profile logger: live heap reached threshold, writing profiles to the log`, with `liveHeapBytes` and `thresholdBytes`.
+2. For each profile, `profile logger profile begin`, numbered `profile logger profile chunk` records containing base64 `data`, and `profile logger profile end` with chunk and byte counts.
+3. `profile logger: wrote profiles` when the dump finishes, or `profile logger: writing profiles failed` if it fails.
 
 Records include `TraceId`, `dumpId`, and `profile` to keep processes and dumps separate. Preserve INFO logs and all chunks; truncated or rotated-away logs cannot reconstruct a complete profile.
 
@@ -41,7 +41,7 @@ Each profile is limited to 64 MiB, both as encoded base64 in the logs and as dec
 To recover one profile by hand, select its chunk lines from JSON logs and decode them:
 
 ```sh
-jq -r 'select(.msg=="memory watcher profile chunk" and .profile=="heap" and
+jq -r 'select(.msg=="profile logger profile chunk" and .profile=="heap" and
   .dumpId=="<id>") | .data' controller.log | tr -d '\n' | base64 -d > heap.pb.gz
 ```
 

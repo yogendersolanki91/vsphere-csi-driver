@@ -86,14 +86,14 @@ func newProfileLogger(cfg Config) (*ProfileLogger, error) {
 		cfg.ThresholdPercent = defaultThresholdPercent
 	}
 	if cfg.ThresholdPercent < 0 || cfg.ThresholdPercent > 100 {
-		return nil, errors.New("memory watcher: ThresholdPercent must be in (0, 100]")
+		return nil, errors.New("profile logger: ThresholdPercent must be in (0, 100]")
 	}
 	if len(cfg.Profiles) == 0 {
 		cfg.Profiles = defaultProfiles
 	}
 	for _, name := range cfg.Profiles {
 		if pprof.Lookup(name) == nil {
-			return nil, fmt.Errorf("memory watcher: unknown pprof profile %q", name)
+			return nil, fmt.Errorf("profile logger: unknown pprof profile %q", name)
 		}
 	}
 	if cfg.Cooldown <= 0 {
@@ -101,7 +101,7 @@ func newProfileLogger(cfg Config) (*ProfileLogger, error) {
 	}
 	p := &ProfileLogger{cfg: cfg, readLive: getLiveHeapSize}
 	if !p.setThreshold() {
-		return nil, errors.New("memory watcher: GOMEMLIMIT is not set or too small to derive a threshold")
+		return nil, errors.New("profile logger: GOMEMLIMIT is not set or too small to derive a threshold")
 	}
 	p.dumpFn = p.dump
 	return p, nil
@@ -129,7 +129,7 @@ func (p *ProfileLogger) start(ctx context.Context) {
 	go func() {
 		<-ctx.Done()
 		p.stopped.Store(true)
-		log.Info("memory watcher stopped")
+		log.Info("profile logger stopped")
 	}()
 	log.With("profileLogger", p).Info("profile logger started")
 }
@@ -213,7 +213,7 @@ func (p *ProfileLogger) traceElevated(ctx context.Context, live uint64) {
 	p.elevatedTraced = true
 	logger.GetLogger(ctx).With("liveHeapBytes", live, "elevatedBytes", p.elevatedBytes,
 		"elevatedFor", time.Since(p.elevatedSince)).
-		Warn("memory watcher: live heap did not drop below the elevated level after GC")
+		Warn("profile logger: live heap did not drop below the elevated level after GC")
 }
 
 func (p *ProfileLogger) dumpAndLog(ctx context.Context, live uint64) {
@@ -224,13 +224,13 @@ func (p *ProfileLogger) dumpAndLog(ctx context.Context, live uint64) {
 		p.mu.Unlock()
 	}()
 	log.With("liveHeapBytes", live, "thresholdBytes", p.threshold).
-		Warn("memory watcher: live heap reached threshold, writing profiles to the log")
+		Warn("profile logger: live heap reached threshold, writing profiles to the log")
 	start := time.Now()
 	if err := p.dumpFn(ctx, live); err != nil {
-		log.With("err", err).Error("memory watcher: writing profiles failed")
+		log.With("err", err).Error("profile logger: writing profiles failed")
 		return
 	}
-	log.With("profiles", p.cfg.Profiles, "duration", time.Since(start)).Info("memory watcher: wrote profiles")
+	log.With("profiles", p.cfg.Profiles, "duration", time.Since(start)).Info("profile logger: wrote profiles")
 }
 
 func (p *ProfileLogger) dump(ctx context.Context, live uint64) error {
@@ -248,11 +248,11 @@ func (p *ProfileLogger) dump(ctx context.Context, live uint64) error {
 // chunk lines, and an end line carrying the chunk and byte counts.
 func logProfile(ctx context.Context, name, stamp string, live uint64) error {
 	log := logger.GetLogger(ctx).With("profile", name, "dumpId", stamp, "liveHeapBytes", live)
-	log.Info("memory watcher profile begin")
+	log.Info("profile logger profile begin")
 	chunks, bytes, err := streamProfile(name, logChunkSize, func(seq int, data string) {
-		log.With("seq", seq, "data", data).Info("memory watcher profile chunk")
+		log.With("seq", seq, "data", data).Info("profile logger profile chunk")
 	})
-	log.With("chunks", chunks, "base64Bytes", bytes).Info("memory watcher profile end")
+	log.With("chunks", chunks, "base64Bytes", bytes).Info("profile logger profile end")
 	return err
 }
 

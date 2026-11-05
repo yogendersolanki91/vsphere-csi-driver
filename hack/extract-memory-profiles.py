@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recover memory-watcher pprof files from logs, directories, tar bundles or ZIPs."""
+"""Recover profile logger pprof files from logs, directories, tar bundles or ZIPs."""
 
 import argparse
 import base64
@@ -31,7 +31,7 @@ import tarfile
 import zipfile
 import zlib
 
-PREFIX = "memory watcher profile "
+PREFIX = "profile logger profile "
 
 
 def records(line):

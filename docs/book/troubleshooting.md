@@ -1,7 +1,7 @@
 # Troubleshooting
 
 For automatic heap, goroutine, and allocation profiles at high Go memory usage,
-see [Memory threshold profiles and log bundle extraction](memory-profiles.md).
+see [Memory threshold profiles and log bundle extraction](profile-logger.md).
 
 vSphere CSI Driver supports 2 levels of logging
 
