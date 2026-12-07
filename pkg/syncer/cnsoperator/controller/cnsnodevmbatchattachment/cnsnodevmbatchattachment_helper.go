@@ -53,7 +53,8 @@ import (
 )
 
 var (
-	GetVMFromVcenter = cnsoperatorutil.GetVMFromVcenter
+	GetVMFromVcenter        = cnsoperatorutil.GetVMFromVcenter
+	GetVMFromVcenterByMoRef = cnsoperatorutil.GetVMFromVcenterByMoRef
 
 	// removePvcFinalizerFn is a package-level function variable so tests can
 	// inject a fake implementation without architecture-specific monkey patching.
@@ -1269,22 +1270,61 @@ func isPvcEncrypted(pvcAnnotations map[string]string) bool {
 // getVmObject find the VM object on vCenter.
 // If VM retrieval from vCenter fails with NotFound error,
 // then it is not considered an error because VM CR is probably being deleted.
-func getVmObject(ctx context.Context, client client.Client, configInfo *config.ConfigurationInfo,
-	instance *v1alpha1.CnsNodeVMBatchAttachment) (*cnsvsphere.VirtualMachine, error) {
+func getVmObject(ctx context.Context, vmOperatorClient client.Client, configInfo *config.ConfigurationInfo,
+	instance *v1alpha1.CnsNodeVMBatchAttachment) (vm *cnsvsphere.VirtualMachine, confirmedGone bool, err error) {
 	log := logger.GetLogger(ctx)
 
 	// Get vm from vCenter.
-	vm, err := GetVMFromVcenter(ctx, instance.Spec.InstanceUUID, configInfo)
+	vm, err = GetVMFromVcenter(ctx, instance.Spec.InstanceUUID, configInfo)
+	if err == nil {
+		log.Infof("Obtained VM object for VM %s from VC", vm.UUID)
+		return vm, false, nil
+	}
+	if err != cnsvsphere.ErrVMNotFound {
+		return nil, false, err
+	}
+	log.Infof("VM %s not found on VC by UUID", instance.Spec.InstanceUUID)
+
+	vmMoRef, err := getVmUniqueID(ctx, vmOperatorClient, instance.Name, instance.Spec.InstanceUUID,
+		instance.Namespace)
 	if err != nil {
-		if err == cnsvsphere.ErrVMNotFound {
-			log.Infof("VM %s not found on VC", instance.Spec.InstanceUUID)
-			return nil, nil
-		}
-		return nil, err
+		return nil, false, err
+	}
+	if vmMoRef == "" {
+		return nil, false, nil
 	}
 
-	log.Infof("Obtained VM object for VM %s from VC", vm.UUID)
-	return vm, nil
+	vm, err = GetVMFromVcenterByMoRef(ctx, instance.Spec.InstanceUUID, vmMoRef, configInfo)
+	if err != nil {
+		return nil, false, err
+	}
+	if vm == nil {
+		log.Infof("VM reference %s recorded on VM CR %s no longer exists on VC", vmMoRef, instance.Name)
+		return nil, true, nil
+	}
+	log.Infof("Obtained VM object for VM %s from VM reference %s", vm.UUID, vmMoRef)
+	return vm, false, nil
+}
+
+func getVmUniqueID(ctx context.Context, vmOperatorClient client.Client,
+	vmName string, instanceUUID string, namespace string) (string, error) {
+	log := logger.GetLogger(ctx)
+	vm := &vmoperatortypes.VirtualMachine{}
+	err := vmOperatorClient.Get(ctx, types.NamespacedName{Name: vmName, Namespace: namespace}, vm)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Infof("VM CR %s not found in namespace %s", vmName, namespace)
+			return "", nil
+		}
+		log.Errorf("failed to get VM CR %s in namespace %s: %+v", vmName, namespace, err)
+		return "", err
+	}
+	if vm.Status.InstanceUUID != instanceUUID {
+		log.Infof("VM CR %s found in namespace %s but InstanceUUID %s does not match expected %s",
+			vmName, namespace, vm.Status.InstanceUUID, instanceUUID)
+		return "", nil
+	}
+	return vm.Status.UniqueID, nil
 }
 
 // getVolumesToAttachAndDetach returns what to attach (PVC -> volumeID) and what to detach

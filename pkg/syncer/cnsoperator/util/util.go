@@ -30,6 +30,7 @@ import (
 	pbmtypes "github.com/vmware/govmomi/pbm/types"
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/vim25/mo"
+	"google.golang.org/grpc/status"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -442,14 +443,68 @@ func GetVMFromVcenter(ctx context.Context, nodeUUID string,
 		return nil, err
 	}
 
-	for _, dc := range dcList {
-		vm, err := dc.GetVirtualMachineByUUID(ctx, nodeUUID, true)
+	return findVMInDatacenters(ctx, nodeUUID, dcList,
+		func(ctx context.Context, dc *cnsvsphere.Datacenter, uuid string) (*cnsvsphere.VirtualMachine, error) {
+			return dc.GetVirtualMachineByUUID(ctx, uuid, true)
+		})
+}
+
+func getConnectedVirtualCenter(ctx context.Context,
+	configInfo *config.ConfigurationInfo) (*cnsvsphere.VirtualCenter, error) {
+	vcconfig, err := cnsvsphere.GetVirtualCenterConfig(ctx, configInfo.GetCfg())
+	var vc *cnsvsphere.VirtualCenter
+	if err == nil {
+		vc, err = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get virtual center instance: %w", err)
+	}
+	if err := vc.Connect(ctx); err != nil {
+		return nil, fmt.Errorf("failed to connect to virtual center: %w", err)
+	}
+	return vc, nil
+}
+
+func GetVMFromVcenterByMoRef(ctx context.Context, instanceUUID string, vmMoRef string,
+	configInfo *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+	vc, err := getConnectedVirtualCenter(ctx, configInfo)
+	if err != nil {
+		return nil, err
+	}
+	vm, err := common.GetSavedAttachmentVM(ctx, vc, map[string]string{
+		common.AttributeVmMoRef:             vmMoRef,
+		common.AttributeVmUUID:              instanceUUID,
+		common.AttributeVCenterInstanceUUID: vc.Client.ServiceContent.About.InstanceUuid,
+	}, true)
+	if err != nil {
+		return nil, errors.New(status.Convert(err).Message())
+	}
+	return vm, nil
+}
+
+func findVMInDatacenters(ctx context.Context, nodeUUID string, dcList []cnsvsphere.Datacenter,
+	find func(ctx context.Context, dc *cnsvsphere.Datacenter, uuid string) (*cnsvsphere.VirtualMachine, error),
+) (*cnsvsphere.VirtualMachine, error) {
+	log := logger.GetLogger(ctx)
+
+	var lookupErrors []error
+	for i := range dcList {
+		dc := &dcList[i]
+		vm, err := find(ctx, dc, nodeUUID)
 		if err != nil {
+			if errors.Is(err, cnsvsphere.ErrVMNotFound) {
+				log.Infof("VM with UUID: %s not found on datacenter: %s", nodeUUID, dc.Name())
+				continue
+			}
 			log.Errorf("failed to find the VM with UUID: %s on datacenter: %s Err: %+v",
 				nodeUUID, dc.Name(), err)
+			lookupErrors = append(lookupErrors, err)
 			continue
 		}
 		return vm, nil
+	}
+	if len(lookupErrors) != 0 {
+		return nil, errors.Join(lookupErrors...)
 	}
 	return nil, cnsvsphere.ErrVMNotFound
 }

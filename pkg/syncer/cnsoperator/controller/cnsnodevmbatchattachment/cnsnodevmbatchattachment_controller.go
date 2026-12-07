@@ -303,7 +303,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	}
 
 	// Get the VM object for the given UUID.
-	vm, err := getVmObject(batchAttachCtx, r.client, r.configInfo, instance)
+	vm, vmConfirmedGone, err := getVmObject(batchAttachCtx, r.vmOperatorClient, r.configInfo, instance)
 	if err != nil {
 		return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 	}
@@ -350,6 +350,21 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	// This means all volumes can be considered detached. So remove finalizer from CR instance.
 	if instance.DeletionTimestamp != nil && vm == nil {
 		log.Infof("Instance %s is being deleted and VM object is also deleted from VC", request.NamespacedName.String())
+
+		if !vmConfirmedGone {
+			vmCrPresent, crErr := isVmInSameNamespace(batchAttachCtx, r.vmOperatorClient, instance.Name,
+				instance.Spec.InstanceUUID, instance.Namespace)
+			if crErr != nil {
+				log.Errorf("failed to verify VM CR for instance %s. Err: %s", request.NamespacedName.String(), crErr)
+				return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, crErr)
+			}
+			if vmCrPresent {
+				vmCrErr := fmt.Errorf("VM with instance UUID %s is not found on vCenter but its VM CR still exists in "+
+					"namespace %s; not releasing CnsNodeVMBatchAttachment %s", instance.Spec.InstanceUUID,
+					instance.Namespace, instance.Name)
+				return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, vmCrErr)
+			}
+		}
 
 		patchErr := removeFinalizerFromCRDInstance(batchAttachCtx, instance, r.client, k8sClient, r.cnsOperatorClient)
 		if patchErr != nil {

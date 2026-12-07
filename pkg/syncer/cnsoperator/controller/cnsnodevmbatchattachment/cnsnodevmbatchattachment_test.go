@@ -5572,3 +5572,247 @@ func TestPVCReadErrorOfDisksWithSamePVCNameKeepsErrorPerDisk(t *testing.T) {
 		assert.NotContains(t, detached.Message, other, "%s must not get the error of %s", entry, other)
 	}
 }
+
+func reconcileDeletingInstance(t *testing.T, instanceUUID string,
+	mock func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error),
+) (*v1alpha1.CnsNodeVMBatchAttachment, reconcile.Result, error) {
+	t.Helper()
+	instance := setupTestCnsNodeVMBatchAttachment()
+	instance.Spec.InstanceUUID = instanceUUID
+	r := setTestEnvironment(&instance, true)
+
+	origGetVM := GetVMFromVcenter
+	origClientFunc := newClientFunc
+	t.Cleanup(func() {
+		GetVMFromVcenter = origGetVM
+		newClientFunc = origClientFunc
+	})
+	GetVMFromVcenter = mock
+	newClientFunc = func(ctx context.Context) (kubernetes.Interface, error) {
+		return getClientSetWithPvc(), nil
+	}
+	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{
+		Name: testCnsNodeVMBatchAttachmentName, Namespace: testNamespace,
+	}}
+	res, err := r.Reconcile(context.TODO(), req)
+
+	updated := &v1alpha1.CnsNodeVMBatchAttachment{}
+	getErr := r.client.Get(context.TODO(), req.NamespacedName, updated)
+	if apierrors.IsNotFound(getErr) {
+		return nil, res, err
+	}
+	if getErr != nil {
+		t.Fatalf("failed to get cnsnodevmbatchattachment instance: %v", getErr)
+	}
+	return updated, res, err
+}
+
+func TestReconcileDeleteKeepsFinalizerWhenVmNotOnVcenterButVmCrExists(t *testing.T) {
+	updated, res, err := reconcileDeletingInstance(t, "test-uuid",
+		func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+			return nil, cnsvsphere.ErrVMNotFound
+		})
+	assert.NoError(t, err)
+	assert.Equal(t, reconcile.Result{RequeueAfter: time.Second}, res)
+	if assert.NotNil(t, updated, "instance must not be released while the VM CR exists") {
+		assert.True(t, controllerutil.ContainsFinalizer(updated, cnsoperatortypes.CNSFinalizer))
+	}
+}
+
+func TestReconcileDeleteKeepsFinalizerWhenVcenterLookupFails(t *testing.T) {
+	updated, res, err := reconcileDeletingInstance(t, "test-uuid",
+		func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+			return nil, fmt.Errorf("transient vCenter failure")
+		})
+	assert.NoError(t, err)
+	assert.Equal(t, reconcile.Result{RequeueAfter: time.Second}, res)
+	if assert.NotNil(t, updated, "instance must not be released on a lookup error") {
+		assert.True(t, controllerutil.ContainsFinalizer(updated, cnsoperatortypes.CNSFinalizer))
+	}
+}
+
+func TestReconcileDeleteReleasesFinalizerWhenVmGoneFromVcenterAndVmCr(t *testing.T) {
+	updated, _, err := reconcileDeletingInstance(t, "test-3",
+		func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+			return nil, cnsvsphere.ErrVMNotFound
+		})
+	assert.NoError(t, err)
+	if updated != nil {
+		assert.False(t, controllerutil.ContainsFinalizer(updated, cnsoperatortypes.CNSFinalizer))
+	}
+}
+
+func restoreVMLookups(t *testing.T) {
+	t.Helper()
+	origGetVM := GetVMFromVcenter
+	origByMoRef := GetVMFromVcenterByMoRef
+	t.Cleanup(func() {
+		GetVMFromVcenter = origGetVM
+		GetVMFromVcenterByMoRef = origByMoRef
+	})
+}
+
+func setVmCrUniqueID(t *testing.T, r *Reconciler, uniqueID string) {
+	t.Helper()
+	vm := &vmoperatortypes.VirtualMachine{}
+	key := types.NamespacedName{Name: testCnsNodeVMBatchAttachmentName, Namespace: testNamespace}
+	assert.NoError(t, r.vmOperatorClient.Get(context.TODO(), key, vm))
+	vm.Status.UniqueID = uniqueID
+	assert.NoError(t, r.vmOperatorClient.Update(context.TODO(), vm))
+}
+
+func TestGetVmObject(t *testing.T) {
+	uuidVM := &cnsvsphere.VirtualMachine{UUID: "by-uuid"}
+	moRefVM := &cnsvsphere.VirtualMachine{UUID: "by-moref"}
+	lookupErr := fmt.Errorf("vCenter unavailable")
+
+	tests := []struct {
+		name         string
+		crUniqueID   string
+		crPresent    bool
+		uuidVM       *cnsvsphere.VirtualMachine
+		uuidErr      error
+		moRefVM      *cnsvsphere.VirtualMachine
+		moRefErr     error
+		wantVM       *cnsvsphere.VirtualMachine
+		wantGone     bool
+		wantErr      error
+		wantMoRefHit bool
+	}{
+		{
+			name: "found by UUID", crPresent: true, crUniqueID: "vm-1", uuidVM: uuidVM, wantVM: uuidVM,
+		},
+		{
+			name: "UUID lookup error", crPresent: true, crUniqueID: "vm-1", uuidErr: lookupErr, wantErr: lookupErr,
+		},
+		{
+			name: "not found by UUID and no VM CR", uuidErr: cnsvsphere.ErrVMNotFound,
+		},
+		{
+			name: "not found by UUID and VM CR has no unique ID", crPresent: true, uuidErr: cnsvsphere.ErrVMNotFound,
+		},
+		{
+			name: "not found by UUID, found by VM CR reference", crPresent: true, crUniqueID: "vm-1",
+			uuidErr: cnsvsphere.ErrVMNotFound, moRefVM: moRefVM, wantVM: moRefVM, wantMoRefHit: true,
+		},
+		{
+			name: "not found by UUID, VM CR reference cannot be verified", crPresent: true, crUniqueID: "vm-1",
+			uuidErr: cnsvsphere.ErrVMNotFound, moRefErr: lookupErr, wantErr: lookupErr, wantMoRefHit: true,
+		},
+		{
+			name: "not found by UUID, VM CR reference confirmed gone", crPresent: true, crUniqueID: "vm-1",
+			uuidErr: cnsvsphere.ErrVMNotFound, wantGone: true, wantMoRefHit: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			restoreVMLookups(t)
+			moRefCalls := 0
+			GetVMFromVcenter = func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+				return tc.uuidVM, tc.uuidErr
+			}
+			GetVMFromVcenterByMoRef = func(ctx context.Context, instanceUUID string, vmMoRef string,
+				configInfo *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+				moRefCalls++
+				assert.Equal(t, "test-uuid", instanceUUID)
+				assert.Equal(t, tc.crUniqueID, vmMoRef)
+				return tc.moRefVM, tc.moRefErr
+			}
+			instance := setupTestCnsNodeVMBatchAttachment()
+			r := setTestEnvironment(&instance, false)
+			if !tc.crPresent {
+				vm := &vmoperatortypes.VirtualMachine{}
+				key := types.NamespacedName{Name: testCnsNodeVMBatchAttachmentName, Namespace: testNamespace}
+				assert.NoError(t, r.vmOperatorClient.Get(context.TODO(), key, vm))
+				assert.NoError(t, r.vmOperatorClient.Delete(context.TODO(), vm))
+			} else {
+				setVmCrUniqueID(t, r, tc.crUniqueID)
+			}
+
+			vm, gone, err := getVmObject(context.TODO(), r.vmOperatorClient, &config.ConfigurationInfo{}, &instance)
+
+			assert.Equal(t, tc.wantErr, err)
+			assert.Equal(t, tc.wantVM, vm)
+			assert.Equal(t, tc.wantGone, gone)
+			assert.Equal(t, tc.wantMoRefHit, moRefCalls == 1)
+		})
+	}
+}
+
+func TestGetVmObjectIgnoresVmCrOfDifferentInstanceUUID(t *testing.T) {
+	restoreVMLookups(t)
+	GetVMFromVcenter = func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, cnsvsphere.ErrVMNotFound
+	}
+	GetVMFromVcenterByMoRef = func(context.Context, string, string,
+		*config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		t.Fatal("must not use the reference of a VM CR that belongs to a different VM")
+		return nil, nil
+	}
+	instance := setupTestCnsNodeVMBatchAttachment()
+	instance.Spec.InstanceUUID = "other-uuid"
+	r := setTestEnvironment(&instance, false)
+	setVmCrUniqueID(t, r, "vm-1")
+
+	vm, gone, err := getVmObject(context.TODO(), r.vmOperatorClient, &config.ConfigurationInfo{}, &instance)
+
+	assert.NoError(t, err)
+	assert.Nil(t, vm)
+	assert.False(t, gone)
+}
+
+func reconcileDeletingWithVmCrReference(t *testing.T,
+	byMoRef func(context.Context, string, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error),
+) *v1alpha1.CnsNodeVMBatchAttachment {
+	t.Helper()
+	instance := setupTestCnsNodeVMBatchAttachment()
+	r := setTestEnvironment(&instance, true)
+	setVmCrUniqueID(t, r, "vm-1")
+	restoreVMLookups(t)
+	origClientFunc := newClientFunc
+	t.Cleanup(func() { newClientFunc = origClientFunc })
+	newClientFunc = func(ctx context.Context) (kubernetes.Interface, error) { return getClientSetWithPvc(), nil }
+	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
+	GetVMFromVcenter = func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, cnsvsphere.ErrVMNotFound
+	}
+	GetVMFromVcenterByMoRef = byMoRef
+	req := reconcile.Request{NamespacedName: types.NamespacedName{
+		Name: testCnsNodeVMBatchAttachmentName, Namespace: testNamespace,
+	}}
+
+	_, err := r.Reconcile(context.TODO(), req)
+	assert.NoError(t, err)
+
+	updated := &v1alpha1.CnsNodeVMBatchAttachment{}
+	getErr := r.client.Get(context.TODO(), req.NamespacedName, updated)
+	if apierrors.IsNotFound(getErr) {
+		return nil
+	}
+	assert.NoError(t, getErr)
+	return updated
+}
+
+func TestReconcileDeleteKeepsFinalizerWhenVmCrReferenceCannotBeVerified(t *testing.T) {
+	updated := reconcileDeletingWithVmCrReference(t, func(context.Context, string, string,
+		*config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, fmt.Errorf("saved VM is not accessible")
+	})
+
+	if assert.NotNil(t, updated, "instance must not be released while its VM cannot be verified") {
+		assert.True(t, controllerutil.ContainsFinalizer(updated, cnsoperatortypes.CNSFinalizer))
+	}
+}
+
+func TestReconcileDeleteReleasesFinalizerWhenVmCrReferenceIsConfirmedGoneDespiteVmCr(t *testing.T) {
+	updated := reconcileDeletingWithVmCrReference(t, func(context.Context, string, string,
+		*config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, nil
+	})
+
+	if updated != nil {
+		assert.False(t, controllerutil.ContainsFinalizer(updated, cnsoperatortypes.CNSFinalizer))
+	}
+}

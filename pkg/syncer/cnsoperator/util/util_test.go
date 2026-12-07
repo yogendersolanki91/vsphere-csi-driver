@@ -28,8 +28,12 @@ import (
 	"github.com/stretchr/testify/require"
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	"github.com/vmware/govmomi"
+	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/pbm"
 	pbmtypes "github.com/vmware/govmomi/pbm/types"
+	"github.com/vmware/govmomi/simulator"
+	"github.com/vmware/govmomi/vim25"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -981,4 +985,117 @@ func TestGetZoneCompatibleDatastoresForPolicy_ClusterInMultipleZones(t *testing.
 		assert.Len(t, zoneCompatibleDS["zone-b"], 1)
 		assert.Equal(t, []string{"ds-1"}, dsIDs)
 	})
+}
+
+func TestFindVMInDatacenters(t *testing.T) {
+	dcs := []cnsvsphere.Datacenter{
+		{Datacenter: object.NewDatacenter(nil, vimtypes.ManagedObjectReference{Type: "Datacenter", Value: "dc-1"})},
+		{Datacenter: object.NewDatacenter(nil, vimtypes.ManagedObjectReference{Type: "Datacenter", Value: "dc-2"})},
+	}
+	foundVM := &cnsvsphere.VirtualMachine{UUID: "vm-uuid"}
+	lookupErr := errors.New("session expired")
+
+	tests := []struct {
+		name    string
+		results []error
+		vm      *cnsvsphere.VirtualMachine
+		wantVM  *cnsvsphere.VirtualMachine
+		wantErr func(error) bool
+	}{
+		{
+			name:    "not found in every datacenter",
+			results: []error{cnsvsphere.ErrVMNotFound, cnsvsphere.ErrVMNotFound},
+			wantErr: func(err error) bool { return err == cnsvsphere.ErrVMNotFound },
+		},
+		{
+			name:    "lookup error is not reported as not found",
+			results: []error{lookupErr, cnsvsphere.ErrVMNotFound},
+			wantErr: func(err error) bool {
+				return err != nil && err != cnsvsphere.ErrVMNotFound && errors.Is(err, lookupErr)
+			},
+		},
+		{
+			name:    "lookup error in every datacenter",
+			results: []error{lookupErr, lookupErr},
+			wantErr: func(err error) bool {
+				return err != nil && err != cnsvsphere.ErrVMNotFound && errors.Is(err, lookupErr)
+			},
+		},
+		{
+			name:    "match after an earlier lookup error wins",
+			results: []error{lookupErr, nil},
+			vm:      foundVM,
+			wantVM:  foundVM,
+			wantErr: func(err error) bool { return err == nil },
+		},
+		{
+			name:    "match in first datacenter",
+			results: []error{nil, nil},
+			vm:      foundVM,
+			wantVM:  foundVM,
+			wantErr: func(err error) bool { return err == nil },
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			call := 0
+			vm, err := findVMInDatacenters(context.TODO(), "vm-uuid", dcs,
+				func(ctx context.Context, dc *cnsvsphere.Datacenter, uuid string) (*cnsvsphere.VirtualMachine, error) {
+					res := tc.results[call]
+					call++
+					if res != nil {
+						return nil, res
+					}
+					return tc.vm, nil
+				})
+			if !tc.wantErr(err) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if vm != tc.wantVM {
+				t.Fatalf("unexpected vm: %v", vm)
+			}
+		})
+	}
+}
+
+func TestFindVMInDatacentersWithInaccessibleVM(t *testing.T) {
+	model := simulator.VPX()
+	model.Machine = 1
+	err := model.Run(func(ctx context.Context, client *vim25.Client) error {
+		finder := find.NewFinder(client)
+		vms, err := finder.VirtualMachineList(ctx, "/*/vm/*")
+		require.NoError(t, err)
+		dcs, err := finder.DatacenterList(ctx, "*")
+		require.NoError(t, err)
+		vm := vms[0]
+		simVM := simulator.Map(ctx).Get(vm.Reference()).(*simulator.VirtualMachine)
+		instanceUUID := simVM.Config.InstanceUuid
+
+		dcList := make([]cnsvsphere.Datacenter, 0, len(dcs))
+		for _, dc := range dcs {
+			dcList = append(dcList, cnsvsphere.Datacenter{Datacenter: dc})
+		}
+		lookup := func(ctx context.Context, dc *cnsvsphere.Datacenter, uuid string) (*cnsvsphere.VirtualMachine, error) {
+			return dc.GetVirtualMachineByUUID(ctx, uuid, true)
+		}
+
+		found, err := findVMInDatacenters(ctx, instanceUUID, dcList, lookup)
+		require.NoError(t, err)
+		require.Equal(t, vm.Reference(), found.Reference())
+
+		restore := unittestcommon.MakeSimulatedVMInaccessible(ctx, client, vm.Reference())
+
+		found, err = findVMInDatacenters(ctx, instanceUUID, dcList, lookup)
+		require.Nil(t, found)
+		require.Equal(t, cnsvsphere.ErrVMNotFound, err,
+			"an inaccessible VM is invisible to the UUID search, which is why UUID absence cannot prove deletion")
+
+		restore()
+
+		found, err = findVMInDatacenters(ctx, instanceUUID, dcList, lookup)
+		require.NoError(t, err)
+		require.Equal(t, vm.Reference(), found.Reference())
+		return nil
+	})
+	require.NoError(t, err)
 }
