@@ -5669,48 +5669,62 @@ func TestGetVmObject(t *testing.T) {
 	lookupErr := fmt.Errorf("vCenter unavailable")
 
 	tests := []struct {
-		name         string
-		crUniqueID   string
-		crPresent    bool
-		uuidVM       *cnsvsphere.VirtualMachine
-		uuidErr      error
-		moRefVM      *cnsvsphere.VirtualMachine
-		moRefErr     error
-		wantVM       *cnsvsphere.VirtualMachine
-		wantGone     bool
-		wantErr      error
-		wantMoRefHit bool
+		name          string
+		crUniqueID    string
+		crPresent     bool
+		uuidVM        *cnsvsphere.VirtualMachine
+		uuidErr       error
+		moRefVM       *cnsvsphere.VirtualMachine
+		moRefErr      error
+		wantVM        *cnsvsphere.VirtualMachine
+		wantGone      bool
+		wantErr       error
+		wantMoRefCall bool
+		wantUUIDCall  bool
 	}{
 		{
-			name: "found by UUID", crPresent: true, crUniqueID: "vm-1", uuidVM: uuidVM, wantVM: uuidVM,
+			name: "no VM CR, found by UUID", uuidVM: uuidVM,
+			wantVM: uuidVM, wantUUIDCall: true,
 		},
 		{
-			name: "UUID lookup error", crPresent: true, crUniqueID: "vm-1", uuidErr: lookupErr, wantErr: lookupErr,
+			name: "no VM CR, not found by UUID", uuidErr: cnsvsphere.ErrVMNotFound,
+			wantUUIDCall: true,
 		},
 		{
-			name: "not found by UUID and no VM CR", uuidErr: cnsvsphere.ErrVMNotFound,
+			name: "no VM CR, UUID lookup error", uuidErr: lookupErr,
+			wantErr: lookupErr, wantUUIDCall: true,
 		},
 		{
-			name: "not found by UUID and VM CR has no unique ID", crPresent: true, uuidErr: cnsvsphere.ErrVMNotFound,
+			name: "VM CR without a recorded reference, found by UUID", crPresent: true, uuidVM: uuidVM,
+			wantVM: uuidVM, wantUUIDCall: true,
 		},
 		{
-			name: "not found by UUID, found by VM CR reference", crPresent: true, crUniqueID: "vm-1",
-			uuidErr: cnsvsphere.ErrVMNotFound, moRefVM: moRefVM, wantVM: moRefVM, wantMoRefHit: true,
+			name: "recorded reference is used first and the UUID search is skipped", crPresent: true, crUniqueID: "vm-1",
+			moRefVM: moRefVM, wantVM: moRefVM, wantMoRefCall: true,
 		},
 		{
-			name: "not found by UUID, VM CR reference cannot be verified", crPresent: true, crUniqueID: "vm-1",
-			uuidErr: cnsvsphere.ErrVMNotFound, moRefErr: lookupErr, wantErr: lookupErr, wantMoRefHit: true,
+			name: "recorded reference cannot be verified, no UUID search", crPresent: true, crUniqueID: "vm-1",
+			moRefErr: lookupErr, wantErr: lookupErr, wantMoRefCall: true,
 		},
 		{
-			name: "not found by UUID, VM CR reference confirmed gone", crPresent: true, crUniqueID: "vm-1",
-			uuidErr: cnsvsphere.ErrVMNotFound, wantGone: true, wantMoRefHit: true,
+			name: "recorded reference is gone and the UUID matches a recreated VM", crPresent: true, crUniqueID: "vm-1",
+			uuidVM: uuidVM, wantVM: uuidVM, wantMoRefCall: true, wantUUIDCall: true,
+		},
+		{
+			name: "recorded reference is gone and the UUID matches nothing", crPresent: true, crUniqueID: "vm-1",
+			uuidErr: cnsvsphere.ErrVMNotFound, wantGone: true, wantMoRefCall: true, wantUUIDCall: true,
+		},
+		{
+			name: "recorded reference is gone and the UUID lookup fails", crPresent: true, crUniqueID: "vm-1",
+			uuidErr: lookupErr, wantErr: lookupErr, wantMoRefCall: true, wantUUIDCall: true,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			restoreVMLookups(t)
-			moRefCalls := 0
+			moRefCalls, uuidCalls := 0, 0
 			GetVMFromVcenter = func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+				uuidCalls++
 				return tc.uuidVM, tc.uuidErr
 			}
 			GetVMFromVcenterByMoRef = func(ctx context.Context, instanceUUID string, vmMoRef string,
@@ -5727,7 +5741,7 @@ func TestGetVmObject(t *testing.T) {
 				key := types.NamespacedName{Name: testCnsNodeVMBatchAttachmentName, Namespace: testNamespace}
 				assert.NoError(t, r.vmOperatorClient.Get(context.TODO(), key, vm))
 				assert.NoError(t, r.vmOperatorClient.Delete(context.TODO(), vm))
-			} else {
+			} else if tc.crUniqueID != "" {
 				setVmCrUniqueID(t, r, tc.crUniqueID)
 			}
 
@@ -5736,7 +5750,8 @@ func TestGetVmObject(t *testing.T) {
 			assert.Equal(t, tc.wantErr, err)
 			assert.Equal(t, tc.wantVM, vm)
 			assert.Equal(t, tc.wantGone, gone)
-			assert.Equal(t, tc.wantMoRefHit, moRefCalls == 1)
+			assert.Equal(t, tc.wantMoRefCall, moRefCalls == 1)
+			assert.Equal(t, tc.wantUUIDCall, uuidCalls == 1)
 		})
 	}
 }

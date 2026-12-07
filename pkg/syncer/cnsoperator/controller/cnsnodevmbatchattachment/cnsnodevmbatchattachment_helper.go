@@ -1274,7 +1274,28 @@ func getVmObject(ctx context.Context, vmOperatorClient client.Client, configInfo
 	instance *v1alpha1.CnsNodeVMBatchAttachment) (vm *cnsvsphere.VirtualMachine, confirmedGone bool, err error) {
 	log := logger.GetLogger(ctx)
 
-	// Get vm from vCenter.
+	vmCr, err := getOwnerVmCr(ctx, vmOperatorClient, instance)
+	if err != nil {
+		return nil, false, err
+	}
+	vmMoRef := ""
+	if vmCr != nil {
+		vmMoRef = vmCr.Status.UniqueID
+	}
+	savedRefGone := false
+	if vmMoRef != "" {
+		vm, err = GetVMFromVcenterByMoRef(ctx, instance.Spec.InstanceUUID, vmMoRef, configInfo)
+		if err != nil {
+			return nil, false, err
+		}
+		if vm != nil {
+			log.Infof("Obtained VM object for VM %s from VM reference %s", vm.UUID, vmMoRef)
+			return vm, false, nil
+		}
+		log.Infof("VM reference %s recorded on VM CR %s no longer exists on VC", vmMoRef, instance.Name)
+		savedRefGone = true
+	}
+
 	vm, err = GetVMFromVcenter(ctx, instance.Spec.InstanceUUID, configInfo)
 	if err == nil {
 		log.Infof("Obtained VM object for VM %s from VC", vm.UUID)
@@ -1283,58 +1304,47 @@ func getVmObject(ctx context.Context, vmOperatorClient client.Client, configInfo
 	if err != cnsvsphere.ErrVMNotFound {
 		return nil, false, err
 	}
-	log.Infof("VM %s not found on VC by UUID", instance.Spec.InstanceUUID)
-
-	vmMoRef, err := getVmUniqueID(ctx, vmOperatorClient, instance.Name, instance.Spec.InstanceUUID,
-		instance.Namespace)
-	if err != nil {
-		return nil, false, err
-	}
-	if vmMoRef == "" {
-		return nil, false, nil
-	}
-
-	vm, err = GetVMFromVcenterByMoRef(ctx, instance.Spec.InstanceUUID, vmMoRef, configInfo)
-	if err != nil {
-		return nil, false, err
-	}
-	if vm == nil {
-		log.Infof("VM reference %s recorded on VM CR %s no longer exists on VC", vmMoRef, instance.Name)
-		return nil, true, nil
-	}
-	log.Infof("Obtained VM object for VM %s from VM reference %s", vm.UUID, vmMoRef)
-	return vm, false, nil
+	log.Infof("VM %s not found on VC", instance.Spec.InstanceUUID)
+	return nil, savedRefGone, nil
 }
 
-func getVmUniqueID(ctx context.Context, vmOperatorClient client.Client,
-	vmName string, instanceUUID string, namespace string) (string, error) {
+func getOwnerVmCr(ctx context.Context, vmOperatorClient client.Client,
+	instance *v1alpha1.CnsNodeVMBatchAttachment) (*vmoperatortypes.VirtualMachine, error) {
 	log := logger.GetLogger(ctx)
+	vmName := instance.Name
+	var ownerUID types.UID
+	for _, owner := range instance.OwnerReferences {
+		if owner.Kind == "VirtualMachine" {
+			vmName, ownerUID = owner.Name, owner.UID
+			break
+		}
+	}
 	vm := &vmoperatortypes.VirtualMachine{}
-	err := vmOperatorClient.Get(ctx, types.NamespacedName{Name: vmName, Namespace: namespace}, vm)
+	err := vmOperatorClient.Get(ctx, types.NamespacedName{Name: vmName, Namespace: instance.Namespace}, vm)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			log.Infof("VM CR %s not found in namespace %s", vmName, namespace)
-			return "", nil
+			log.Infof("VM CR %s not found in namespace %s", vmName, instance.Namespace)
+			return nil, nil
 		}
-		log.Errorf("failed to get VM CR %s in namespace %s: %+v", vmName, namespace, err)
-		return "", err
+		log.Errorf("failed to get VM CR %s in namespace %s: %+v", vmName, instance.Namespace, err)
+		return nil, err
 	}
-	if vm.Status.InstanceUUID != instanceUUID {
+	if ownerUID != "" {
+		if vm.UID != ownerUID {
+			log.Infof("VM CR %s in namespace %s is not the owner of CnsNodeVMBatchAttachment %s",
+				vmName, instance.Namespace, instance.Name)
+			return nil, nil
+		}
+		return vm, nil
+	}
+	if vm.Status.InstanceUUID != instance.Spec.InstanceUUID {
 		log.Infof("VM CR %s found in namespace %s but InstanceUUID %s does not match expected %s",
-			vmName, namespace, vm.Status.InstanceUUID, instanceUUID)
-		return "", nil
+			vmName, instance.Namespace, vm.Status.InstanceUUID, instance.Spec.InstanceUUID)
+		return nil, nil
 	}
-	return vm.Status.UniqueID, nil
+	return vm, nil
 }
 
-// getVolumesToAttachAndDetach returns what to attach (PVC -> volumeID) and what to detach
-// (volumeID -> disk).
-//
-// A PVC that cannot be handled now (for example it does not exist or is not bound) is left out of
-// both, so the rest still go ahead. Its error is recorded in its status and returned in volumeErr,
-// so the reconcile retries it.
-//
-// err is only returned when the lists cannot be built at all.
 func getVolumesToAttachAndDetach(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
 	vm *cnsvsphere.VirtualMachine, client client.Client, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client) (pvcsToAttach map[string]string,

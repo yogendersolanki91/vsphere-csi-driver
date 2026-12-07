@@ -352,13 +352,12 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		log.Infof("Instance %s is being deleted and VM object is also deleted from VC", request.NamespacedName.String())
 
 		if !vmConfirmedGone {
-			vmCrPresent, crErr := isVmInSameNamespace(batchAttachCtx, r.vmOperatorClient, instance.Name,
-				instance.Spec.InstanceUUID, instance.Namespace)
+			ownerVmCr, crErr := getOwnerVmCr(batchAttachCtx, r.vmOperatorClient, instance)
 			if crErr != nil {
 				log.Errorf("failed to verify VM CR for instance %s. Err: %s", request.NamespacedName.String(), crErr)
 				return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, crErr)
 			}
-			if vmCrPresent {
+			if ownerVmCr != nil && ownerVmCr.DeletionTimestamp == nil {
 				vmCrErr := fmt.Errorf("VM with instance UUID %s is not found on vCenter but its VM CR still exists in "+
 					"namespace %s; not releasing CnsNodeVMBatchAttachment %s", instance.Spec.InstanceUUID,
 					instance.Namespace, instance.Name)

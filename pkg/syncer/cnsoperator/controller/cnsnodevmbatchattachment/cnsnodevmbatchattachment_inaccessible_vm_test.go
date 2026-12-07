@@ -19,6 +19,7 @@ package cnsnodevmbatchattachment
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -30,6 +31,7 @@ import (
 	"github.com/vmware/govmomi/vim25"
 	"google.golang.org/grpc/status"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -199,4 +201,150 @@ func TestAttachWithInaccessibleVMReportsErrorInsteadOfDeletedVM(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+const ownerVmCrUID = types.UID("owner-vm-cr-uid")
+
+func ownedInstance() v1alpha1.CnsNodeVMBatchAttachment {
+	instance := setupTestCnsNodeVMBatchAttachment()
+	instance.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "vmoperator.vmware.com/v1alpha5", Kind: "VirtualMachine",
+		Name: testCnsNodeVMBatchAttachmentName, UID: ownerVmCrUID,
+	}}
+	return instance
+}
+
+func replaceVmCr(t *testing.T, r *Reconciler, uid types.UID, statusInstanceUUID, uniqueID string, deleting bool) {
+	t.Helper()
+	key := types.NamespacedName{Name: testCnsNodeVMBatchAttachmentName, Namespace: testNamespace}
+	existing := &vmoperatortypes.VirtualMachine{}
+	require.NoError(t, r.vmOperatorClient.Get(context.TODO(), key, existing))
+	require.NoError(t, r.vmOperatorClient.Delete(context.TODO(), existing))
+	vm := &vmoperatortypes.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, UID: uid},
+		Status: vmoperatortypes.VirtualMachineStatus{
+			InstanceUUID: statusInstanceUUID, UniqueID: uniqueID,
+		},
+	}
+	if deleting {
+		vm.Finalizers = []string{"vmoperator.vmware.com/virtualmachine"}
+	}
+	require.NoError(t, r.vmOperatorClient.Create(context.TODO(), vm))
+	if deleting {
+		require.NoError(t, r.vmOperatorClient.Delete(context.TODO(), vm))
+	}
+	stored := &vmoperatortypes.VirtualMachine{}
+	require.NoError(t, r.vmOperatorClient.Get(context.TODO(), key, stored))
+	require.Equal(t, deleting, stored.DeletionTimestamp != nil, "fixture lost its deletion timestamp")
+}
+
+func TestGetVmObjectUsesOwnerVmCrWhoseStatusWasWiped(t *testing.T) {
+	restoreVMLookups(t)
+	moRefVM := &cnsvsphere.VirtualMachine{UUID: "by-moref"}
+	GetVMFromVcenter = func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, cnsvsphere.ErrVMNotFound
+	}
+	var gotMoRef string
+	GetVMFromVcenterByMoRef = func(_ context.Context, _ string, vmMoRef string,
+		_ *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		gotMoRef = vmMoRef
+		return moRefVM, nil
+	}
+	instance := ownedInstance()
+	r := setTestEnvironment(&instance, false)
+	replaceVmCr(t, r, ownerVmCrUID, "", "vm-82", false)
+
+	vm, gone, err := getVmObject(context.TODO(), r.vmOperatorClient, &config.ConfigurationInfo{}, &instance)
+
+	assert.NoError(t, err)
+	assert.Equal(t, moRefVM, vm)
+	assert.False(t, gone)
+	assert.Equal(t, "vm-82", gotMoRef)
+}
+
+func TestGetVmObjectIgnoresVmCrThatDoesNotOwnTheInstance(t *testing.T) {
+	restoreVMLookups(t)
+	GetVMFromVcenter = func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, cnsvsphere.ErrVMNotFound
+	}
+	GetVMFromVcenterByMoRef = func(context.Context, string, string,
+		*config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		t.Fatal("must not use the reference of a VM CR that does not own the instance")
+		return nil, nil
+	}
+	instance := ownedInstance()
+	r := setTestEnvironment(&instance, false)
+	replaceVmCr(t, r, types.UID("another-vm-cr-uid"), "test-uuid", "vm-99", false)
+
+	vm, gone, err := getVmObject(context.TODO(), r.vmOperatorClient, &config.ConfigurationInfo{}, &instance)
+
+	assert.NoError(t, err)
+	assert.Nil(t, vm)
+	assert.False(t, gone)
+}
+
+func reconcileDeletingOwned(t *testing.T, statusInstanceUUID, uniqueID string, vmCrDeleting bool,
+	byMoRef func(context.Context, string, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error),
+) *v1alpha1.CnsNodeVMBatchAttachment {
+	t.Helper()
+	instance := ownedInstance()
+	r := setTestEnvironment(&instance, true)
+	replaceVmCr(t, r, ownerVmCrUID, statusInstanceUUID, uniqueID, vmCrDeleting)
+	restoreVMLookups(t)
+	origClientFunc := newClientFunc
+	t.Cleanup(func() { newClientFunc = origClientFunc })
+	newClientFunc = func(context.Context) (kubernetes.Interface, error) { return getClientSetWithPvc(), nil }
+	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
+	GetVMFromVcenter = func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, cnsvsphere.ErrVMNotFound
+	}
+	GetVMFromVcenterByMoRef = byMoRef
+	req := reconcile.Request{NamespacedName: types.NamespacedName{
+		Name: testCnsNodeVMBatchAttachmentName, Namespace: testNamespace,
+	}}
+
+	_, err := r.Reconcile(context.TODO(), req)
+	assert.NoError(t, err)
+
+	updated := &v1alpha1.CnsNodeVMBatchAttachment{}
+	getErr := r.client.Get(context.TODO(), req.NamespacedName, updated)
+	if apierrors.IsNotFound(getErr) {
+		return nil
+	}
+	assert.NoError(t, getErr)
+	return updated
+}
+
+func TestReconcileDeleteKeepsFinalizerWhenOwnerVmCrStatusWasWipedAndVmIsInaccessible(t *testing.T) {
+	updated := reconcileDeletingOwned(t, "", "vm-82", false, func(context.Context, string, string,
+		*config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, fmt.Errorf("saved VM is not accessible")
+	})
+
+	if assert.NotNil(t, updated, "instance must not be released while its VM is inaccessible") {
+		assert.True(t, controllerutil.ContainsFinalizer(updated, cnsoperatortypes.CNSFinalizer))
+	}
+}
+
+func TestReconcileDeleteKeepsFinalizerWhenOwnerVmCrHasNoRecordedReference(t *testing.T) {
+	updated := reconcileDeletingOwned(t, "", "", false, func(context.Context, string, string,
+		*config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		t.Fatal("no reference is recorded, nothing to look up")
+		return nil, nil
+	})
+
+	if assert.NotNil(t, updated, "instance must not be released while the owning VM CR exists") {
+		assert.True(t, controllerutil.ContainsFinalizer(updated, cnsoperatortypes.CNSFinalizer))
+	}
+}
+
+func TestReconcileDeleteReleasesFinalizerWhenOwnerVmCrIsBeingDeleted(t *testing.T) {
+	updated := reconcileDeletingOwned(t, "", "", true, func(context.Context, string, string,
+		*config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		return nil, nil
+	})
+
+	if updated != nil {
+		assert.False(t, controllerutil.ContainsFinalizer(updated, cnsoperatortypes.CNSFinalizer))
+	}
 }
